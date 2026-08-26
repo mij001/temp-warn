@@ -1,0 +1,78 @@
+# cputemp-warn configuration
+#
+# Copied to ~/.config/cputemp-warn/config.toml on install. Edit it there,
+# then restart the daemon:
+#
+#   systemctl --user restart cputemp-warn
+#
+# Check what your thresholds resolve to on this machine at any time with:
+#
+#   cputemp-warn --status
+
+# How often to sample, in seconds. Reads are cheap (a few sysfs files), so
+# there is little reason to go above 5.
+poll_interval = 3.0
+
+# Which hwmon chip to read. "auto" picks the first CPU chip it finds,
+# preferring coretemp (Intel), then k10temp/zenpower (AMD), then cpu_thermal
+# (ARM). Override with an exact chip name if auto-detection guesses wrong;
+# `sensors` lists the names available on your machine.
+chip = "auto"
+
+# Which readings to watch: "all", "package", or "cores".
+sources = "all"
+
+# Sensor labels to skip entirely, e.g. ["Core 3"].
+ignore_labels = []
+
+
+[behavior]
+
+# How far a temperature must fall below a threshold before the plateau timer
+# is considered broken. Without this, one cool sample would restart the clock
+# and a genuinely sustained load might never alert.
+hysteresis = 3.0
+
+# Notify when temperatures return to normal after an alert.
+recovery_notice = true
+
+# Include the busiest process in the alert, so the warning is actionable.
+show_top_process = true
+
+
+# --- Tiers ------------------------------------------------------------------
+#
+# A tier fires when the hottest monitored sensor stays at or above `threshold`
+# continuously for `sustain` seconds. Brief spikes never alert.
+#
+# `threshold` accepts:
+#   90          an absolute temperature in °C
+#   "crit-10"   10°C below the chip's own critical temperature
+#   "crit"      the critical temperature itself
+#   "92%"       a percentage of it
+#
+# The offset forms are what make this file portable: "crit-10" is 90°C on a
+# chip that trips at 100°C and 85°C on one that trips at 95°C, so the same
+# config behaves sensibly on Intel, AMD and ARM without editing.
+#
+# `repeat` re-alerts every N seconds while the plateau holds (0 disables).
+# `timeout` is how long the notification stays on screen in ms (0 = until
+# dismissed, -1 = let Plasma decide).
+
+[[tiers]]
+name = "Warning"
+threshold = "crit-10"
+sustain = 90
+repeat = 300
+urgency = "normal"
+icon = "dialog-warning"
+timeout = 20000
+
+[[tiers]]
+name = "Critical"
+threshold = "crit-3"
+sustain = 45
+repeat = 120
+urgency = "critical"
+icon = "dialog-error"
+timeout = 0

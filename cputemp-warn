@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""
+cputemp-warn — sustained CPU temperature warning daemon for KDE Plasma.
+
+Reads CPU core temperatures straight from sysfs (hwmon) and raises desktop
+notifications only when a temperature stays at or above a configured
+threshold for a configured length of time — a "plateau" — instead of firing
+on the brief spikes that are normal under load.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
+from glob import glob
+from pathlib import Path
+
+APP_NAME = "cputemp-warn"
+
+# hwmon chip names that expose CPU core temperatures, in preference order.
+CPU_CHIP_PRIORITY = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal")
+
+URGENCY = {"low": 0, "normal": 1, "critical": 2}
+
+# Used only when a chip reports no critical temperature of its own, so that
+# "crit-N" thresholds still resolve to something sane on exotic hardware.
+FALLBACK_CRIT = 100.0
+
+DEFAULTS = {
+    "poll_interval": 3.0,
+    "chip": "auto",
+    "sources": "all",
+    "ignore_labels": [],
+    "hysteresis": 3.0,
+    "recovery_notice": True,
+    "show_top_process": True,
+    "tiers": [
+        {
+            "name": "Warning",
+            "threshold": "crit-10",
+            "sustain": 90.0,
+            "repeat": 300.0,
+            "urgency": "normal",
+            "icon": "dialog-warning",
+            "timeout": 20000,
+        },
+        {
+            "name": "Critical",
+            "threshold": "crit-3",
+            "sustain": 45.0,
+            "repeat": 120.0,
+            "urgency": "critical",
+            "icon": "dialog-error",
+            "timeout": 0,
+        },
+    ],
+}
+
+
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
+    return Path(base) / APP_NAME / "config.toml"
+
+
+def state_path() -> Path:
+    """Where the daemon publishes live state for the plasmoid to read.
+
+    Prefers the tmpfs runtime dir so the file never touches disk and is
+    cleaned up automatically when the session ends.
+    """
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base:
+        return Path(base) / APP_NAME / "state.json"
+    cache = os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
+    return Path(cache) / APP_NAME / "state.json"
+
+
+# State older than this is treated as "daemon not running".
+STATE_MAX_AGE = 20.0
+
+
+def log(level: str, message: str) -> None:
+    # stderr, not stdout: journald captures both, and it keeps --json output
+    # clean enough for the plasmoid to parse.
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{stamp} {level:<5} {message}", file=sys.stderr, flush=True)
+
+
+def fmt_duration(seconds: float) -> str:
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+# --------------------------------------------------------------------------
+# Sensor discovery
+# --------------------------------------------------------------------------
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def _read_milli(path: Path) -> float | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw) / 1000.0
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class Sensor:
+    label: str
+    kind: str  # "package" | "core" | "other"
+    input_path: Path
+    crit: float | None
+
+    def read(self) -> float | None:
+        return _read_milli(self.input_path)
+
+
+def _classify(label: str) -> str:
+    low = label.lower()
+    if "package" in low or low.startswith(("tctl", "tdie")):
+        return "package"
+    if low.startswith(("core", "tccd")):
+        return "core"
+    return "other"
+
+
+def _temp_index(path: Path) -> int:
+    # "temp10_input" -> 10, so sensors sort numerically rather than as strings.
+    digits = "".join(c for c in path.name[4:] if c.isdigit())
+    return int(digits) if digits else 0
+
+
+def find_cpu_chip(preferred: str = "auto") -> tuple[str, Path]:
+    """Locate the hwmon directory exposing CPU temperatures.
+
+    Resolved by chip *name* rather than hwmonN index, because the index is
+    assigned in probe order and is not stable across reboots.
+    """
+    found: dict[str, Path] = {}
+    for hwmon in sorted(glob("/sys/class/hwmon/hwmon*")):
+        name = _read_text(Path(hwmon) / "name")
+        if name:
+            found.setdefault(name, Path(hwmon))
+
+    if preferred != "auto":
+        if preferred in found:
+            return preferred, found[preferred]
+        available = ", ".join(sorted(found)) or "none"
+        raise SystemExit(
+            f"{APP_NAME}: chip '{preferred}' not found. Available chips: {available}"
+        )
+
+    for candidate in CPU_CHIP_PRIORITY:
+        if candidate in found:
+            return candidate, found[candidate]
+
+    available = ", ".join(sorted(found)) or "none"
+    raise SystemExit(
+        f"{APP_NAME}: no CPU temperature chip found. Available chips: {available}\n"
+        f"Set chip = \"<name>\" in {config_path()} to pick one manually."
+    )
+
+
+def discover_sensors(chip_dir: Path) -> list[Sensor]:
+    sensors: list[Sensor] = []
+    for input_path in sorted(chip_dir.glob("temp*_input"), key=_temp_index):
+        stem = input_path.name[: -len("_input")]
+        label = _read_text(chip_dir / f"{stem}_label") or stem
+        crit = None
+        for suffix in ("crit", "max"):
+            crit = _read_milli(chip_dir / f"{stem}_{suffix}")
+            if crit is not None:
+                break
+        sensors.append(Sensor(label, _classify(label), input_path, crit))
+    return sensors
+
+
+def select_sensors(sensors: list[Sensor], sources: str, ignore: list[str]) -> list[Sensor]:
+    ignored = {name.lower() for name in ignore}
+    kept = [s for s in sensors if s.label.lower() not in ignored]
+
+    if sources == "package":
+        chosen = [s for s in kept if s.kind == "package"]
+    elif sources == "cores":
+        chosen = [s for s in kept if s.kind == "core"]
+    elif sources == "all":
+        chosen = kept
+    else:
+        raise SystemExit(
+            f"{APP_NAME}: sources must be \"all\", \"package\" or \"cores\" (got {sources!r})"
+        )
+
+    # Fall back rather than monitoring nothing at all.
+    return chosen or kept
+
+
+# --------------------------------------------------------------------------
+# Plateau tracking
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Tier:
+    name: str
+    threshold_spec: str | float
+    sustain: float
+    repeat: float
+    urgency: str
+    icon: str
+    timeout: int
+    threshold: float = 0.0  # resolved against the chip's crit temp at startup
+
+    def resolve(self, crit: float | None) -> None:
+        self.threshold = resolve_threshold(self.threshold_spec, crit, self.name)
+
+
+def resolve_threshold(spec: str | float, crit: float | None, tier_name: str) -> float:
+    """Turn a threshold spec into an absolute temperature.
+
+    Accepts an absolute number (95), an offset from the chip's critical
+    temperature ("crit-10"), the critical temperature itself ("crit"), or a
+    percentage of it ("92%"). Offsets are what make one config portable: the
+    same file gives 90/97°C on a chip that trips at 100°C and 85/92°C on one
+    that trips at 95°C.
+    """
+    if isinstance(spec, (int, float)):
+        return float(spec)
+
+    text = str(spec).strip().lower().replace(" ", "")
+    ceiling = crit if crit is not None else FALLBACK_CRIT
+
+    if text.endswith("%"):
+        try:
+            return ceiling * float(text[:-1]) / 100.0
+        except ValueError:
+            pass
+    elif text == "crit":
+        return ceiling
+    elif text.startswith("crit") and len(text) > 4 and text[4] in "+-":
+        try:
+            return ceiling + float(text[4:])
+        except ValueError:
+            pass
+    else:
+        try:
+            return float(text)
+        except ValueError:
+            pass
+
+    raise SystemExit(
+        f"{APP_NAME}: tier '{tier_name}' has an invalid threshold {spec!r}. "
+        f"Use a number (95), an offset from critical (\"crit-10\"), "
+        f"\"crit\", or a percentage (\"92%\")."
+    )
+
+
+class TierTracker:
+    """Tracks how long the hottest reading has held at or above a threshold.
+
+    A dip counts as part of the same plateau as long as it stays within the
+    hysteresis band; only a real drop below `threshold - hysteresis` clears
+    the timer. That keeps a single cool sample from restarting the clock.
+    """
+
+    def __init__(self, tier: Tier, hysteresis: float) -> None:
+        self.tier = tier
+        self.hysteresis = hysteresis
+        self.above_since: float | None = None
+        self.peak = 0.0
+        self.peak_label = ""
+
+    def reset(self) -> None:
+        self.above_since = None
+        self.peak = 0.0
+        self.peak_label = ""
+
+    def update(self, temp: float, now: float, label: str = "") -> None:
+        if temp >= self.tier.threshold:
+            if self.above_since is None:
+                self.above_since = now
+                self.peak = temp
+                self.peak_label = label
+            if temp > self.peak:
+                self.peak = temp
+                self.peak_label = label
+        elif temp < self.tier.threshold - self.hysteresis:
+            self.reset()
+
+    def elapsed(self, now: float) -> float:
+        return 0.0 if self.above_since is None else now - self.above_since
+
+    def plateaued(self, now: float) -> bool:
+        return self.above_since is not None and self.elapsed(now) >= self.tier.sustain
+
+
+@dataclass
+class Episode:
+    """One continuous stretch spent above at least one tier's threshold."""
+
+    started: float
+    tier_name: str
+    peak: float
+    peak_label: str
+    last_notified: float = 0.0
+
+
+# --------------------------------------------------------------------------
+# Notifications
+# --------------------------------------------------------------------------
+
+
+class Notifier:
+    """Sends desktop notifications over D-Bus, reusing one notification slot.
+
+    Reusing the id means an alert upgrades in place (Warning -> Critical ->
+    recovered) instead of stacking a new popup for every state change.
+    """
+
+    def __init__(self) -> None:
+        self._iface = None
+        self._notification_id = 0
+
+    def _interface(self):
+        if self._iface is None:
+            import dbus
+
+            bus = dbus.SessionBus()
+            obj = bus.get_object(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications"
+            )
+            self._iface = dbus.Interface(obj, "org.freedesktop.Notifications")
+        return self._iface
+
+    def send(
+        self,
+        summary: str,
+        body: str,
+        urgency: str = "normal",
+        icon: str = "dialog-warning",
+        timeout: int = -1,
+    ) -> None:
+        try:
+            import dbus
+
+            hints = {
+                "urgency": dbus.Byte(URGENCY.get(urgency, 1)),
+                "category": "device.error",
+                "desktop-entry": APP_NAME,
+            }
+            new_id = self._interface().Notify(
+                APP_NAME,
+                dbus.UInt32(self._notification_id),
+                icon,
+                summary,
+                body,
+                [],
+                hints,
+                timeout,
+            )
+            self._notification_id = int(new_id)
+        except Exception as exc:  # noqa: BLE001 - any failure falls back
+            self._iface = None
+            self._fallback(summary, body, urgency, icon, exc)
+
+    def _fallback(
+        self, summary: str, body: str, urgency: str, icon: str, exc: Exception
+    ) -> None:
+        try:
+            subprocess.run(
+                [
+                    "notify-send",
+                    "--app-name", APP_NAME,
+                    "--urgency", urgency,
+                    "--icon", icon,
+                    summary,
+                    body,
+                ],
+                check=True,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            log("ERROR", f"could not deliver notification ({exc}): {summary} — {body}")
+
+
+# --------------------------------------------------------------------------
+# Top CPU consumer (context for the alert body)
+# --------------------------------------------------------------------------
+
+
+def _proc_snapshot() -> dict[str, tuple[str, int]]:
+    snapshot: dict[str, tuple[str, int]] = {}
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return snapshot
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat", "rb") as handle:
+                data = handle.read()
+        except OSError:
+            continue
+        # comm is parenthesised and may itself contain spaces or parens,
+        # so anchor on the *last* ')' and parse the fixed fields after it.
+        try:
+            close = data.rindex(b")")
+            comm = data[data.index(b"(") + 1 : close].decode("utf-8", "replace")
+            fields = data[close + 2 :].split()
+            utime, stime = int(fields[11]), int(fields[12])
+        except (ValueError, IndexError):
+            continue
+        snapshot[entry.name] = (comm, utime + stime)
+    return snapshot
+
+
+def top_cpu_process(sample: float = 0.25) -> tuple[str, float] | None:
+    """Return (command, percent_cpu) for the busiest process, or None."""
+    first = _proc_snapshot()
+    if not first:
+        return None
+    start = time.monotonic()
+    time.sleep(sample)
+    second = _proc_snapshot()
+    span = time.monotonic() - start
+    if span <= 0:
+        return None
+
+    ticks_per_sec = os.sysconf("SC_CLK_TCK")
+    best: tuple[float, str] | None = None
+    for pid, (comm, ticks) in second.items():
+        previous = first.get(pid)
+        if previous is None:
+            continue
+        delta = ticks - previous[1]
+        if delta <= 0:
+            continue
+        percent = delta / ticks_per_sec / span * 100.0
+        if best is None or percent > best[0]:
+            best = (percent, comm)
+    if best is None:
+        return None
+    return best[1], best[0]
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Config:
+    poll_interval: float
+    chip: str
+    sources: str
+    ignore_labels: list[str]
+    hysteresis: float
+    recovery_notice: bool
+    show_top_process: bool
+    tiers: list[Tier] = field(default_factory=list)
+
+
+def _tier_from(raw: dict, index: int) -> Tier:
+    def need(key: str) -> object:
+        if key not in raw:
+            raise SystemExit(f"{APP_NAME}: tier #{index + 1} is missing '{key}'")
+        return raw[key]
+
+    urgency = str(raw.get("urgency", "normal")).lower()
+    if urgency not in URGENCY:
+        raise SystemExit(
+            f"{APP_NAME}: tier '{raw.get('name', index + 1)}' has invalid urgency "
+            f"{urgency!r} (use low, normal or critical)"
+        )
+    raw_threshold = need("threshold")
+    return Tier(
+        name=str(need("name")),
+        threshold_spec=(
+            raw_threshold
+            if isinstance(raw_threshold, (int, float))
+            else str(raw_threshold)
+        ),
+        sustain=float(need("sustain")),
+        repeat=float(raw.get("repeat", 0)),
+        urgency=urgency,
+        icon=str(raw.get("icon", "dialog-warning")),
+        timeout=int(raw.get("timeout", -1)),
+    )
+
+
+def load_config(path: Path | None) -> Config:
+    target = path or config_path()
+    data: dict = {}
+    if target.exists():
+        try:
+            with target.open("rb") as handle:
+                data = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise SystemExit(f"{APP_NAME}: cannot read {target}: {exc}") from exc
+    else:
+        log("INFO", f"no config at {target}, using built-in defaults")
+
+    merged = {**DEFAULTS, **data}
+    behavior = data.get("behavior", {})
+    for key in ("hysteresis", "recovery_notice", "show_top_process"):
+        if key in behavior:
+            merged[key] = behavior[key]
+
+    tiers = [_tier_from(raw, i) for i, raw in enumerate(merged["tiers"])]
+    if not tiers:
+        raise SystemExit(f"{APP_NAME}: no tiers configured in {target}")
+
+    poll = float(merged["poll_interval"])
+    if poll <= 0:
+        raise SystemExit(f"{APP_NAME}: poll_interval must be greater than 0")
+
+    return Config(
+        poll_interval=poll,
+        chip=str(merged["chip"]),
+        sources=str(merged["sources"]),
+        ignore_labels=list(merged["ignore_labels"]),
+        hysteresis=float(merged["hysteresis"]),
+        recovery_notice=bool(merged["recovery_notice"]),
+        show_top_process=bool(merged["show_top_process"]),
+        tiers=tiers,
+    )
+
+
+# --------------------------------------------------------------------------
+# Monitor
+# --------------------------------------------------------------------------
+
+
+class Monitor:
+    def __init__(self, config: Config, notifier: Notifier) -> None:
+        self.config = config
+        self.notifier = notifier
+        self.chip_name, chip_dir = find_cpu_chip(config.chip)
+        all_sensors = discover_sensors(chip_dir)
+        if not all_sensors:
+            raise SystemExit(
+                f"{APP_NAME}: chip '{self.chip_name}' exposes no temperature inputs"
+            )
+        self.sensors = select_sensors(all_sensors, config.sources, config.ignore_labels)
+
+        # Lowest critical temperature among monitored sensors: the point the
+        # whole package must stay under, and the anchor for "crit-N" tiers.
+        crits = [s.crit for s in self.sensors if s.crit is not None]
+        self.crit = min(crits) if crits else None
+
+        for tier in config.tiers:
+            tier.resolve(self.crit)
+        # Highest threshold first, so the most severe matching tier wins.
+        config.tiers.sort(key=lambda t: t.threshold, reverse=True)
+
+        self.trackers = [TierTracker(t, config.hysteresis) for t in config.tiers]
+        self.episode: Episode | None = None
+        self._state_error: str | None = None
+
+    # -- readings ---------------------------------------------------------
+
+    def read_all(self) -> list[tuple[Sensor, float]]:
+        readings = []
+        for sensor in self.sensors:
+            value = sensor.read()
+            if value is not None:
+                readings.append((sensor, value))
+        return readings
+
+    def _core_summary(self, readings: list[tuple[Sensor, float]]) -> str:
+        cores = [(s, v) for s, v in readings if s.kind == "core"]
+        if not cores:
+            cores = readings
+        listed = "  ".join(f"{s.label.replace('Core ', 'C')}:{v:.0f}" for s, v in cores)
+        if self.crit is not None:
+            return f"{listed}  °C   (crit {self.crit:.0f}°C)"
+        return f"{listed}  °C"
+
+    # -- notification bodies ----------------------------------------------
+
+    def _alert_body(
+        self,
+        tracker: TierTracker,
+        readings: list[tuple[Sensor, float]],
+        hottest: tuple[Sensor, float],
+        now: float,
+    ) -> str:
+        sensor, value = hottest
+        tier = tracker.tier
+        lines = [
+            f"{sensor.label} at {value:.0f}°C — held ≥{tier.threshold:.0f}°C "
+            f"for {fmt_duration(tracker.elapsed(now))}",
+            self._core_summary(readings),
+        ]
+        if self.config.show_top_process:
+            top = top_cpu_process()
+            if top is not None:
+                name, percent = top
+                lines.append(f"Top process: {name} — {percent:.0f}% CPU")
+        return "\n".join(lines)
+
+    def _recovery_body(self, episode: Episode, now: float) -> str:
+        return (
+            f"Peaked at {episode.peak:.0f}°C on {episode.peak_label}.\n"
+            f"Elevated for {fmt_duration(now - episode.started)}."
+        )
+
+    # -- state publishing --------------------------------------------------
+
+    def snapshot(
+        self,
+        readings: list[tuple[Sensor, float]],
+        active: TierTracker | None,
+        now: float,
+    ) -> dict:
+        hottest = max(readings, key=lambda pair: pair[1]) if readings else None
+
+        # The tier the current reading exceeds right now, with no regard for
+        # how long it has been there. Lets the plasmoid colour immediately
+        # while `state` stays reserved for confirmed plateaus.
+        instant = None
+        if hottest is not None:
+            instant = next(
+                (t.tier.name for t in self.trackers if hottest[1] >= t.tier.threshold),
+                None,
+            )
+
+        return {
+            "updated": time.time(),
+            "daemon": True,
+            "chip": self.chip_name,
+            "crit": self.crit,
+            "state": active.tier.name.lower() if active else "normal",
+            "active_tier": active.tier.name if active else None,
+            "instant_tier": instant,
+            "hottest": (
+                {"label": hottest[0].label, "temp": round(hottest[1], 1)}
+                if hottest
+                else None
+            ),
+            "sensors": [
+                {
+                    "label": sensor.label,
+                    "temp": round(value, 1),
+                    "kind": sensor.kind,
+                    "crit": sensor.crit,
+                }
+                for sensor, value in readings
+            ],
+            "tiers": [
+                {
+                    "name": tracker.tier.name,
+                    "threshold": round(tracker.tier.threshold, 1),
+                    "sustain": tracker.tier.sustain,
+                    "elapsed": round(tracker.elapsed(now), 1),
+                    "progress": (
+                        min(1.0, tracker.elapsed(now) / tracker.tier.sustain)
+                        if tracker.tier.sustain > 0
+                        else 1.0
+                    ),
+                    "above": tracker.above_since is not None,
+                    "plateaued": tracker.plateaued(now),
+                }
+                for tracker in self.trackers
+            ],
+            "episode": (
+                {
+                    "tier": self.episode.tier_name,
+                    "peak": round(self.episode.peak, 1),
+                    "peak_label": self.episode.peak_label,
+                    "duration": round(now - self.episode.started, 1),
+                }
+                if self.episode
+                else None
+            ),
+        }
+
+    def write_state(self, snapshot: dict) -> None:
+        path = state_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Write-then-rename so a reader never sees a half-written file.
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(snapshot))
+            tmp.replace(path)
+        except OSError as exc:
+            # Log a given failure once, not once per poll.
+            message = f"could not publish state to {path}: {exc}"
+            if message != self._state_error:
+                self._state_error = message
+                log("WARN", message)
+            return
+        if self._state_error is not None:
+            self._state_error = None
+            log("INFO", f"publishing state to {path}")
+
+    # -- main loop --------------------------------------------------------
+
+    def tick(self, now: float) -> None:
+        readings = self.read_all()
+        if not readings:
+            log("WARN", "no temperature readings available this cycle")
+            return
+
+        hottest = max(readings, key=lambda pair: pair[1])
+        hot_sensor, hot_value = hottest
+
+        for tracker in self.trackers:
+            tracker.update(hot_value, now, hot_sensor.label)
+
+        active = next((t for t in self.trackers if t.plateaued(now)), None)
+        try:
+            self._react(readings, hottest, active, now)
+        finally:
+            self.write_state(self.snapshot(readings, active, now))
+
+    def _react(
+        self,
+        readings: list[tuple[Sensor, float]],
+        hottest: tuple[Sensor, float],
+        active: TierTracker | None,
+        now: float,
+    ) -> None:
+        hot_sensor, hot_value = hottest
+
+        if active is not None:
+            if self.episode is None:
+                # Seed from the tracker, not the current sample: the hottest
+                # moment of the plateau usually happened before it was
+                # confirmed, and that is the number worth reporting.
+                self.episode = Episode(
+                    started=active.above_since or now,
+                    tier_name=active.tier.name,
+                    peak=max(hot_value, active.peak),
+                    peak_label=(
+                        active.peak_label
+                        if active.peak >= hot_value
+                        else hot_sensor.label
+                    ),
+                )
+                fire = True
+            else:
+                if hot_value > self.episode.peak:
+                    self.episode.peak = hot_value
+                    self.episode.peak_label = hot_sensor.label
+                changed = self.episode.tier_name != active.tier.name
+                repeat = active.tier.repeat
+                due = repeat > 0 and (now - self.episode.last_notified) >= repeat
+                self.episode.tier_name = active.tier.name
+                fire = changed or due
+
+            if fire:
+                tier = active.tier
+                body = self._alert_body(active, readings, hottest, now)
+                summary = f"CPU {tier.name.lower()}: {hot_value:.0f}°C sustained"
+                self.notifier.send(
+                    summary, body, tier.urgency, tier.icon, tier.timeout
+                )
+                self.episode.last_notified = now
+                log(
+                    tier.name.upper(),
+                    f"{hot_sensor.label} {hot_value:.0f}C plateau "
+                    f"{fmt_duration(active.elapsed(now))} (peak {self.episode.peak:.0f}C)",
+                )
+            return
+
+        if self.episode is not None:
+            episode = self.episode
+            self.episode = None
+            log(
+                "OK",
+                f"recovered; peak {episode.peak:.0f}C on {episode.peak_label} "
+                f"over {fmt_duration(now - episode.started)}",
+            )
+            if self.config.recovery_notice:
+                self.notifier.send(
+                    "CPU temperature back to normal",
+                    self._recovery_body(episode, now),
+                    urgency="low",
+                    icon="dialog-information",
+                    timeout=8000,
+                )
+
+    def run(self) -> int:
+        log(
+            "INFO",
+            f"monitoring {self.chip_name}: "
+            + ", ".join(s.label for s in self.sensors),
+        )
+        for tier in self.config.tiers:
+            log(
+                "INFO",
+                f"tier {tier.name}: >= {tier.threshold:.0f}°C for "
+                f"{fmt_duration(tier.sustain)} (repeat "
+                + (f"every {fmt_duration(tier.repeat)})" if tier.repeat > 0 else "off)"),
+            )
+        while True:
+            self.tick(time.monotonic())
+            time.sleep(self.config.poll_interval)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+
+def cmd_status(monitor: Monitor) -> int:
+    readings = monitor.read_all()
+    print(f"chip: {monitor.chip_name}")
+    print(f"sensors monitored ({len(monitor.sensors)}):")
+    for sensor, value in readings:
+        crit = f"crit {sensor.crit:.0f}°C" if sensor.crit is not None else "crit n/a"
+        print(f"  {sensor.label:<16} {value:6.1f}°C   {crit}   [{sensor.kind}]")
+    if readings:
+        sensor, value = max(readings, key=lambda pair: pair[1])
+        print(f"\nhottest: {sensor.label} at {value:.1f}°C")
+    print("\ntiers:")
+    for tier in monitor.config.tiers:
+        repeat = fmt_duration(tier.repeat) if tier.repeat > 0 else "off"
+        print(
+            f"  {tier.name:<10} >= {tier.threshold:5.1f}°C for "
+            f"{fmt_duration(tier.sustain):<8} repeat {repeat:<8} urgency {tier.urgency}"
+        )
+    print(f"\nhysteresis: {monitor.config.hysteresis:.1f}°C")
+    print(f"poll interval: {monitor.config.poll_interval:.1f}s")
+    return 0
+
+
+def read_published_state() -> dict | None:
+    """Return the daemon's published state, or None if absent or stale."""
+    try:
+        data = json.loads(state_path().read_text())
+    except (OSError, ValueError):
+        return None
+    updated = data.get("updated")
+    if not isinstance(updated, (int, float)):
+        return None
+    if time.time() - updated > STATE_MAX_AGE:
+        return None
+    return data
+
+
+def cmd_json(monitor: Monitor) -> int:
+    """Emit machine-readable state for the plasmoid.
+
+    Prefers the running daemon's state, which carries the plateau timers.
+    Falls back to a live reading so the widget still shows temperatures when
+    the daemon is not running.
+    """
+    published = read_published_state()
+    if published is not None:
+        print(json.dumps(published))
+        return 0
+
+    now = time.monotonic()
+    readings = monitor.read_all()
+    snapshot = monitor.snapshot(readings, None, now)
+    snapshot["daemon"] = False
+    print(json.dumps(snapshot))
+    return 0
+
+
+def cmd_test(monitor: Monitor) -> int:
+    readings = monitor.read_all()
+    if not readings:
+        print("no readings available", file=sys.stderr)
+        return 1
+    hottest = max(readings, key=lambda pair: pair[1])
+    for tracker in monitor.trackers:
+        tier = tracker.tier
+        tracker.above_since = time.monotonic() - tier.sustain
+        tracker.peak = hottest[1]
+        body = monitor._alert_body(tracker, readings, hottest, time.monotonic())
+        monitor.notifier.send(
+            f"[test] CPU {tier.name.lower()}: {hottest[1]:.0f}°C sustained",
+            body,
+            tier.urgency,
+            tier.icon,
+            tier.timeout,
+        )
+        print(f"sent test notification for tier '{tier.name}'")
+        time.sleep(2)
+        tracker.reset()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Warn when CPU core temperatures plateau above a threshold.",
+    )
+    parser.add_argument("-c", "--config", type=Path, help="path to config.toml")
+    parser.add_argument(
+        "--status", action="store_true", help="print current temps and config, then exit"
+    )
+    parser.add_argument(
+        "--test", action="store_true", help="fire one sample notification per tier"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print current state as JSON (used by the plasmoid), then exit",
+    )
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config)
+    monitor = Monitor(config, Notifier())
+
+    if args.json:
+        return cmd_json(monitor)
+    if args.status:
+        return cmd_status(monitor)
+    if args.test:
+        return cmd_test(monitor)
+
+    try:
+        return monitor.run()
+    except KeyboardInterrupt:
+        log("INFO", "stopped")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

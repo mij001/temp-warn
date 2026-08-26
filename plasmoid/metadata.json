@@ -1,0 +1,20 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "cputemp-warn"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "CPU core temperatures with sustained-heat (plateau) warnings",
+        "Icon": "temperature-warm",
+        "Id": "org.kde.plasma.cputempwarn",
+        "License": "MIT",
+        "Name": "CPU Temperature Warning",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware"
+}

@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+
+# Packaged widget — rebuilt from plasmoid/ on demand, so not tracked.
+plasmoid.tar.gz

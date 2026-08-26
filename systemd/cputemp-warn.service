@@ -1,0 +1,41 @@
+[Unit]
+Description=CPU temperature plateau warnings
+Documentation=file:%h/.config/cputemp-warn/config.toml
+# The session bus carries the notifications; the daemon reconnects on its own
+# if the notification server is not up yet, so this is ordering, not a hard dep.
+After=dbus.socket graphical-session.target
+Wants=dbus.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cputemp-warn
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10s
+
+# Monitoring must never be the reason the machine is busy.
+Nice=10
+IOSchedulingClass=idle
+
+# Creates %t/cputemp-warn for the state file the plasmoid reads, and makes it
+# writable despite ProtectSystem=strict below.
+RuntimeDirectory=cputemp-warn
+RuntimeDirectoryMode=0700
+
+# Reads sysfs and /proc, writes only its state file under XDG_RUNTIME_DIR.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target

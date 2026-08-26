@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+                          http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+
+  <kcfgfile name=""/>
+
+  <group name="General">
+    <!-- Absolute path so the widget works regardless of plasmashell's PATH.
+         The executable data engine runs this through a shell, so $HOME expands. -->
+    <entry name="command" type="String">
+      <default>$HOME/.local/bin/cputemp-warn</default>
+    </entry>
+
+    <entry name="updateInterval" type="Int">
+      <default>5</default>
+    </entry>
+
+    <entry name="showTemperature" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <entry name="showIcon" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <!-- Hide the widget in the system tray until temperatures get interesting. -->
+    <entry name="autoHide" type="Bool">
+      <default>true</default>
+    </entry>
+  </group>
+</kcfg>
